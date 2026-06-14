@@ -1,61 +1,136 @@
 // Package ecb is the library behind the ecb command line:
-// the HTTP client, request shaping, and the typed data models for ecb.
+// the HTTP client, request shaping, and the typed data models for ECB exchange rates.
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The Client talks to the ECB Statistical Data Warehouse (data-api.ecb.europa.eu),
+// returns SDMX-JSON responses, and decodes them into clean RateRecord values.
+// It paces requests, retries transient failures, and sets an honest User-Agent.
 package ecb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"regexp"
-	"strings"
+	"sort"
+	"strconv"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to ecb. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "ecb/dev (+https://github.com/tamnd/ecb-cli)"
+const Host = "data-api.ecb.europa.eu"
+const BaseURL = "https://data-api.ecb.europa.eu/service/data"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at ecb.com; change it once you
-// know the real endpoints you want to read.
-const Host = "ecb.com"
+// KnownCurrencies is the fixed set of major currency codes this CLI supports.
+var KnownCurrencies = []string{
+	"USD", "GBP", "JPY", "CHF", "AUD", "CAD", "CNY", "SEK", "NOK", "DKK",
+	"PLN", "HUF", "CZK", "RON", "BGN", "HRK", "INR", "KRW", "SGD", "HKD",
+	"MXN", "BRL", "ZAR", "TRY",
+}
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+// RateRecord is one exchange rate observation.
+type RateRecord struct {
+	Date     string  `json:"date" kit:"id"`
+	Currency string  `json:"currency"`
+	Rate     float64 `json:"rate"`
+}
 
-// Client talks to ecb over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds all tunables for the Client.
+type Config struct {
+	BaseURL   string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
+	Rate      time.Duration
+	Retries   int
+	Timeout   time.Duration
+}
+
+// DefaultConfig returns sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   BaseURL,
+		UserAgent: "tamnd-ecb-cli/0.1 (tamnd87@gmail.com)",
+		Rate:      500 * time.Millisecond,
+		Retries:   3,
+		Timeout:   20 * time.Second,
+	}
+}
+
+// Client talks to the ECB data API.
+type Client struct {
+	cfg  Config
+	HTTP *http.Client
+	// exported for newClient in domain.go to set
+	UserAgent string
+	Rate      time.Duration
+	Retries   int
 
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
+// NewClient returns a Client with DefaultConfig settings.
 func NewClient() *Client {
+	cfg := DefaultConfig()
 	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		cfg:       cfg,
+		HTTP:      &http.Client{Timeout: cfg.Timeout},
+		UserAgent: cfg.UserAgent,
+		Rate:      cfg.Rate,
+		Retries:   cfg.Retries,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, rawURL string) ([]byte, error) {
+// GetRates returns exchange rates for a currency pair.
+// freq: "D" (daily), "M" (monthly), or "A" (annual).
+// start/end: date strings; empty means no bound.
+// limit > 0: append lastNObservations param.
+func (c *Client) GetRates(ctx context.Context, currency, freq, start, end string, limit int) ([]RateRecord, error) {
+	if freq == "" {
+		freq = "M"
+	}
+	series := freq + "." + currency + ".EUR.SP00.A"
+	rawURL := c.cfg.BaseURL + "/EXR/" + series + "?format=jsondata"
+	if start != "" {
+		rawURL += "&startPeriod=" + start
+	}
+	if end != "" {
+		rawURL += "&endPeriod=" + end
+	}
+	if limit > 0 {
+		rawURL += "&lastNObservations=" + strconv.Itoa(limit)
+	}
+
+	body, err := c.get(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return parseSDMX(body, currency)
+}
+
+// GetRatesURL fetches and parses an SDMX-JSON response from an arbitrary URL.
+// This is mainly used in tests to point at a local httptest server.
+func (c *Client) GetRatesURL(ctx context.Context, rawURL, currency string) ([]RateRecord, error) {
+	body, err := c.get(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return parseSDMX(body, currency)
+}
+
+// GetLatest returns the most recent rate for each major currency (monthly freq).
+func (c *Client) GetLatest(ctx context.Context) ([]RateRecord, error) {
+	var out []RateRecord
+	for _, cur := range KnownCurrencies {
+		recs, err := c.GetRates(ctx, cur, "M", "", "", 1)
+		if err != nil {
+			// skip currencies with errors (some may not be available)
+			continue
+		}
+		out = append(out, recs...)
+	}
+	return out, nil
+}
+
+// get fetches url and returns the response body. It paces and retries.
+func (c *Client) get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
@@ -84,6 +159,7 @@ func (c *Client) do(ctx context.Context, rawURL string) (body []byte, retry bool
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -117,117 +193,103 @@ func (c *Client) pace() {
 }
 
 func backoff(attempt int) time.Duration {
-	d := time.Duration(attempt) * 500 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
-	}
+	d := min(time.Duration(attempt)*500*time.Millisecond, 5*time.Second)
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on ecb.com. It is a stand-in for the typed records you
-// will model from the real ecb endpoints.
-//
-// The kit struct tags make it addressable as a resource URI (see domain.go): ID
-// is the URI id, and Body is the long text `ecb cat` and the Markdown
-// export print. The table tags shape the terminal grid (`-o table`) without
-// touching the JSON: URL is flagged the canonical column the `url` format prints,
-// and Body is hidden from the grid with `table:"-"` because a long preview wrecks
-// a row, though it still rides in `-o json` and `ecb cat`. Swap `-` for
-// `table:"body,truncate"` if you would rather clip it to the terminal width.
-type Page struct {
-	ID    string `json:"id" kit:"id" table:"id"`
-	URL   string `json:"url" table:"url,url"`
-	Title string `json:"title,omitempty" table:"title"`
-	Body  string `json:"body,omitempty" kit:"body" table:"-"`
+// --- SDMX-JSON wire types ---
+
+type wireSDMX struct {
+	Structure wireStructure `json:"structure"`
+	DataSets  []wireDataSet `json:"dataSets"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+type wireStructure struct {
+	Dimensions wireDimensions `json:"dimensions"`
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+type wireDimensions struct {
+	Observation []wireDimension `json:"observation"`
+}
+
+type wireDimension struct {
+	ID     string      `json:"id"`
+	Values []wireValue `json:"values"`
+}
+
+type wireValue struct {
+	ID string `json:"id"`
+}
+
+type wireDataSet struct {
+	Series map[string]wireSeries `json:"series"`
+}
+
+type wireSeries struct {
+	Observations map[string][]float64 `json:"observations"`
+}
+
+// parseSDMX decodes an SDMX-JSON body into RateRecords for the given currency.
+func parseSDMX(body []byte, currency string) ([]RateRecord, error) {
+	var w wireSDMX
+	if err := json.Unmarshal(body, &w); err != nil {
+		return nil, fmt.Errorf("decode SDMX-JSON: %w", err)
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
+
+	// Find the TIME_PERIOD dimension (first observation dimension).
+	var dates []string
+	for _, dim := range w.Structure.Dimensions.Observation {
+		if dim.ID == "TIME_PERIOD" {
+			for _, v := range dim.Values {
+				dates = append(dates, v.ID)
+			}
 			break
 		}
 	}
+	if len(dates) == 0 {
+		return nil, fmt.Errorf("no TIME_PERIOD dimension found")
+	}
+
+	if len(w.DataSets) == 0 {
+		return nil, fmt.Errorf("no dataSets in response")
+	}
+	ds := w.DataSets[0]
+
+	// Pick any series (usually just one for a specific currency query).
+	var seriesKeys []string
+	for k := range ds.Series {
+		seriesKeys = append(seriesKeys, k)
+	}
+	sort.Strings(seriesKeys)
+
+	var out []RateRecord
+	for _, sk := range seriesKeys {
+		s := ds.Series[sk]
+		// Collect observation indices and sort them.
+		var indices []int
+		for idxStr := range s.Observations {
+			idx, err := strconv.Atoi(idxStr)
+			if err != nil {
+				continue
+			}
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+
+		for _, idx := range indices {
+			if idx >= len(dates) {
+				continue
+			}
+			vals := s.Observations[strconv.Itoa(idx)]
+			if len(vals) == 0 {
+				continue
+			}
+			out = append(out, RateRecord{
+				Date:     dates[idx],
+				Currency: currency,
+				Rate:     vals[0],
+			})
+		}
+	}
 	return out, nil
-}
-
-// Search fetches the site's search results for query and returns the matching
-// pages as stubs, the same shape PageLinks emits, so every hit is an addressable
-// ecb.com page URI a host can follow. Like the rest of the scaffold it is a
-// stand-in: it reads the links out of a results page rather than a real search
-// API. Point it at the real endpoint and parse the real result shape once you
-// know it.
-func (c *Client) Search(ctx context.Context, query string, limit int) ([]*Page, error) {
-	body, err := c.Get(ctx, BaseURL+"/search?q="+url.QueryEscape(query))
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
 }
