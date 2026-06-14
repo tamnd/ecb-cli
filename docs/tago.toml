@@ -1,0 +1,10 @@
+title       = "ecb"
+baseURL     = "https://ecb-cli.tamnd.com/"
+description = "A command line for ECB exchange rates."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/ecb-cli"
