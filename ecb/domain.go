@@ -2,34 +2,18 @@ package ecb
 
 import (
 	"context"
-	"net/url"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes ecb as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/ecb-cli/ecb"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// ecb:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone ecb binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the ecb driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the ecb driver. It carries no state.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme and identity for this domain.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "ecb",
@@ -39,45 +23,33 @@ func (Domain) Info() kit.DomainInfo {
 			Short:  "A command line for ECB exchange rates.",
 			Long: `A command line for ECB exchange rates.
 
-ecb reads public ecb data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+ecb reads public data from the European Central Bank Statistical Data Warehouse
+over plain HTTPS, shapes it into clean records, and prints output that pipes into
+the rest of your tools. No API key required.`,
+			Site: "data.ecb.europa.eu",
 			Repo: "https://github.com/tamnd/ecb-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `ecb page` and
-	// `ant get ecb://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "rates",
+		Group:   "read",
+		Summary: "Fetch exchange rates for a currency pair",
+	}, getRates)
 
-	// List op: members of a page, the home of `ecb links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// ecb://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
-
-	// Search op: a free-text query, the home of `ecb search` and the
-	// search box a host (ant) shows for this domain. A top-level op named "search"
-	// is exactly what kit.Host.Searchable looks for. Like links it emits page
-	// stubs, so a host can follow any hit to its own ecb://page/ URI.
-	kit.Handle(app, kit.OpMeta{Name: "search", Group: "read",
-		Summary: "Search ecb",
-		Args:    []kit.Arg{{Name: "query", Help: "search query"}}}, searchPages)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "latest",
+		Group:   "read",
+		Summary: "Latest rate for every major currency",
+	}, getLatest)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the Client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -96,105 +68,95 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type ratesInput struct {
+	Currency string  `kit:"flag" help:"currency code (USD, GBP, JPY, etc.)"`
+	Freq     string  `kit:"flag" help:"frequency: D=daily, M=monthly, A=annual (default M)"`
+	Start    string  `kit:"flag" help:"start period (YYYY-MM-DD or YYYY-MM)"`
+	End      string  `kit:"flag" help:"end period (YYYY-MM-DD or YYYY-MM)"`
+	Limit    int     `kit:"flag,inherit" help:"max observations"`
+	Client   *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
-}
-
-type searchRef struct {
-	Query  string  `kit:"arg" help:"search query"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type latestInput struct {
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+func getRates(ctx context.Context, in ratesInput, emit func(*RateRecord) error) error {
+	currency := in.Currency
+	if currency == "" {
+		currency = "USD"
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
+	freq := in.Freq
+	if freq == "" {
+		freq = "M"
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	recs, err := in.Client.GetRates(ctx, currency, freq, in.Start, in.End, in.Limit)
+	if err != nil {
+		return err
+	}
+	for i := range recs {
+		if err := emit(&recs[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func searchPages(ctx context.Context, in searchRef, emit func(*Page) error) error {
-	pages, err := in.Client.Search(ctx, in.Query, in.Limit)
+func getLatest(ctx context.Context, in latestInput, emit func(*RateRecord) error) error {
+	recs, err := in.Client.GetLatest(ctx)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range recs {
+		if err := emit(&recs[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
+// --- Classify / Locate ---
 
-// Classify turns any accepted input — a bare path or a full ecb.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns an input string into a (type, id) pair.
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized ecb reference: %q", input)
+	input = strings.TrimSpace(input)
+	// EXR series key
+	if strings.HasPrefix(input, "EXR/") {
+		return "series", input, nil
 	}
-	return "page", id, nil
+	// 3-letter currency code (all alpha)
+	if len(input) == 3 && isAlpha(input) {
+		return "currency", strings.ToUpper(input), nil
+	}
+	// "latest" keyword
+	if strings.EqualFold(input, "latest") {
+		return "query", "latest", nil
+	}
+	return "", "", errs.Usage("unrecognized ecb reference: %q", input)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+// Locate returns the live https URL for a (type, id) pair.
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "currency":
+		return "https://data.ecb.europa.eu/data/datasets/EXR/data/" + id + ".EUR", nil
+	case "series":
+		return "https://data.ecb.europa.eu/data/datasets/" + id, nil
+	case "query":
+		return "https://data.ecb.europa.eu/", nil
+	default:
 		return "", errs.Usage("ecb has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func isAlpha(s string) bool {
+	for _, r := range s {
+		if (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') {
+			return false
+		}
 	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+	return true
 }
